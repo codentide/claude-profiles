@@ -1,0 +1,201 @@
+#!/bin/sh
+# claude-profiles — run Claude Code under a named account profile.
+#
+#   claude-profiles --profile personal [claude args...]
+#   claude-profiles --profile            # list profiles
+#
+# A profile is a Claude Code config directory: ~/.claude-<name>. One profile
+# (CLAUDE_PROFILES_DEFAULT, "default" unless set) maps to the stock ~/.claude.
+# An unknown name offers to create it, or suggests the closest existing one.
+#
+# Plain POSIX sh on purpose: it works from any shell, from scripts, over ssh
+# and inside terminal panes, unlike a shell function.
+#
+# Environment:
+#   CLAUDE_PROFILES_HOME     where profile dirs live          (default: $HOME)
+#   CLAUDE_PROFILES_DEFAULT  name of the profile that is ~/.claude (default: default)
+#   CLAUDE_PROFILES_BIN      real claude binary; set this when another wrapper
+#                            sits in front of it, otherwise it is looked up in
+#                            PATH skipping this script
+#
+# Exported to claude: CLAUDE_CONFIG_DIR (non-default profiles) and
+# CLAUDE_PROFILE (the active name, handy for a status line).
+
+set -u
+
+PROFILES_HOME=${CLAUDE_PROFILES_HOME:-$HOME}
+DEFAULT_NAME=${CLAUDE_PROFILES_DEFAULT:-default}
+ME=${0##*/}
+
+die() {
+  printf '%s: %s\n' "$ME" "$1" >&2
+  exit "${2:-2}"
+}
+
+# The stock config dir is ~/.claude; every other profile gets a suffix.
+profile_dir() {
+  if [ "$1" = "$DEFAULT_NAME" ]; then
+    printf '%s/.claude\n' "$PROFILES_HOME"
+  else
+    printf '%s/.claude-%s\n' "$PROFILES_HOME" "$1"
+  fi
+}
+
+valid_name() {
+  case $1 in
+    '' | -* | *[!a-z0-9_-]*) return 1 ;;
+  esac
+  return 0
+}
+
+list_profiles() {
+  printf '%s\n' "$DEFAULT_NAME"
+  for d in "$PROFILES_HOME"/.claude-*; do
+    [ -d "$d" ] || continue
+    printf '%s\n' "${d#"$PROFILES_HOME"/.claude-}"
+  done
+}
+
+# Closest existing profile within 2 edits (Levenshtein), or nothing.
+suggest() {
+  list_profiles | awk -v t="$1" '
+    function lev(a, b,   la, lb, i, j, cost, d, m, y, z) {
+      la = length(a); lb = length(b)
+      for (i = 0; i <= la; i++) d[i, 0] = i
+      for (j = 0; j <= lb; j++) d[0, j] = j
+      for (i = 1; i <= la; i++)
+        for (j = 1; j <= lb; j++) {
+          cost = (substr(a, i, 1) == substr(b, j, 1)) ? 0 : 1
+          m = d[i - 1, j] + 1
+          y = d[i, j - 1] + 1
+          z = d[i - 1, j - 1] + cost
+          if (y < m) m = y
+          if (z < m) m = z
+          d[i, j] = m
+        }
+      return d[la, lb]
+    }
+    {
+      dist = lev(t, $0)
+      if (best == "" || dist < bd) { best = $0; bd = dist }
+    }
+    END { if (best != "" && bd <= 2 && bd < length(t)) print best }
+  '
+}
+
+interactive() {
+  { [ -t 0 ] && [ -t 2 ]; } || [ "${CLAUDE_PROFILES_FORCE_INTERACTIVE:-}" = 1 ]
+}
+
+create_profile() {
+  dir=$(profile_dir "$1")
+  mkdir -p "$dir" || die "could not create $dir" 1
+  chmod 700 "$dir"
+  printf '%s: created profile %s (%s). Run /login on first start.\n' "$ME" "$1" "$dir" >&2
+}
+
+# Sets $name to an existing profile, creating or correcting it if the user wants.
+resolve_profile() {
+  name=$1
+  [ "$name" = "$DEFAULT_NAME" ] && return 0
+  valid_name "$name" || die "invalid profile name '$name' (use a-z, 0-9, _ and -)"
+  [ -d "$(profile_dir "$name")" ] && return 0
+
+  if ! interactive; then
+    die "unknown profile '$name'. Existing: $(list_profiles | tr '\n' ' ')"
+  fi
+
+  guess=$(suggest "$name")
+  if [ -n "$guess" ]; then
+    printf "Unknown profile '%s'. Did you mean '%s'? [Y]es / [c]reate '%s' / [n]o: " "$name" "$guess" "$name" >&2
+    read -r ans || exit 1
+    case $ans in
+      '' | y | Y) name=$guess ;;
+      c | C) create_profile "$name" ;;
+      *) exit 1 ;;
+    esac
+  else
+    printf "Profile '%s' does not exist. Create it? [y/N]: " "$name" >&2
+    read -r ans || exit 1
+    case $ans in
+      y | Y) create_profile "$name" ;;
+      *) exit 1 ;;
+    esac
+  fi
+}
+
+find_claude() {
+  if [ -n "${CLAUDE_PROFILES_BIN:-}" ]; then
+    [ -x "$CLAUDE_PROFILES_BIN" ] || return 1
+    printf '%s\n' "$CLAUDE_PROFILES_BIN"
+    return 0
+  fi
+  old_ifs=$IFS
+  IFS=:
+  for dir in $PATH; do
+    cand=$dir/claude
+    if [ -f "$cand" ] && [ -x "$cand" ] && ! [ "$cand" -ef "$0" ]; then
+      IFS=$old_ifs
+      printf '%s\n' "$cand"
+      return 0
+    fi
+  done
+  IFS=$old_ifs
+  return 1
+}
+
+# Pull --profile out of the arguments, keeping the order of everything else.
+# Parsing stops at "--" so a prompt that mentions the flag is left alone.
+profile=""
+n=$#
+i=0
+while [ "$i" -lt "$n" ]; do
+  arg=$1
+  shift
+  i=$((i + 1))
+  case $arg in
+    --profile)
+      if [ "$#" -eq 0 ]; then
+        printf 'Profiles (%s):\n' "$PROFILES_HOME"
+        list_profiles | sed 's/^/  /'
+        exit 0
+      fi
+      case $1 in
+        -*) die "--profile needs a name, got '$1'" ;;
+      esac
+      profile=$1
+      shift
+      i=$((i + 1))
+      ;;
+    --profile=*) profile=${arg#--profile=} ;;
+    --)
+      set -- "$@" "$arg"
+      r=$((n - i))
+      while [ "$r" -gt 0 ]; do
+        set -- "$@" "$1"
+        shift
+        r=$((r - 1))
+      done
+      break
+      ;;
+    *) set -- "$@" "$arg" ;;
+  esac
+done
+
+if [ -n "$profile" ]; then
+  resolve_profile "$profile"
+  if [ "$name" = "$DEFAULT_NAME" ]; then
+    unset CLAUDE_CONFIG_DIR
+  else
+    CLAUDE_CONFIG_DIR=$(profile_dir "$name")
+    export CLAUDE_CONFIG_DIR
+  fi
+  CLAUDE_PROFILE=$name
+  export CLAUDE_PROFILE
+elif [ -z "${CLAUDE_CONFIG_DIR:-}" ]; then
+  CLAUDE_PROFILE=$DEFAULT_NAME
+  export CLAUDE_PROFILE
+fi
+
+bin=$(find_claude) || die "cannot find the claude binary (set CLAUDE_PROFILES_BIN)" 127
+exec "$bin" "$@"

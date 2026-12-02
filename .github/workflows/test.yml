@@ -1,0 +1,10 @@
+name: test
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get install -y dash
+      - name: Run tests under sh, bash and dash
+        run: sh test/run.sh && bash test/run.sh && dash test/run.sh

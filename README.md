@@ -10,6 +10,8 @@ claude --profile              # list profiles
 
 A profile is just a Claude Code config directory (`~/.claude-<name>`), selected through `CLAUDE_CONFIG_DIR`. Each one has its own login, settings, memory and history, so two sessions never share an account.
 
+This is the approach the Claude Code team [recommends for multiple accounts](https://github.com/anthropics/claude-code/issues/27359) (one config directory per account, see the [env vars docs](https://code.claude.com/docs/en/env-vars)). There is no built-in `--profile` flag; this script adds one, plus a profile list, typo suggestions and `CLAUDE_PROFILE` for your status line.
+
 Unknown names don't fail blindly:
 
 ```
